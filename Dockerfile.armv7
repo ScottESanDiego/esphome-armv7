@@ -34,31 +34,28 @@ RUN pip install --no-cache-dir -U pip uv==0.10.1
 
 COPY requirements.txt /
 
-# Rust-based deps (cbor2 via smp, resvg-py, ...) publish no armv7 wheels for
-# CPython 3.14, so build them from sdist with current rustup stable (Debian's
-# rustc lags their MSRV). libffi-dev is needed for cffi (via cryptography).
-# Toolchain removed again in the final stage.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        libffi-dev zlib1g-dev libjpeg62-turbo-dev cmake \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-
+# Build deps for Rust/C-extension sdists that lack armv7 wheels (cbor2,
+# resvg-py, pycares, ...): rustup stable (Debian's rustc lags their MSRV),
+# headers for cffi/Pillow, and cmake for pycares. Install, build, and
+# removal must share ONE layer or the ~700MB toolchain lives in the image
+# forever; only the compiled wheels survive in this layer.
 ENV PATH=/root/.cargo/bin:${PATH}
-# Cores to use for source builds; each compiles under QEMU emulation when
-# cross-building, so generous values help on big hosts (CI passes its core count).
 ARG BUILD_JOBS
 ENV CARGO_BUILD_JOBS=${BUILD_JOBS}
 ENV MAKEFLAGS=-j${BUILD_JOBS}
 
-RUN \
-    uv pip install --no-cache-dir --index-strategy unsafe-best-match \
-    -r /requirements.txt
-
-# Install the ESPHome Device Builder dashboard.
-RUN uv pip install --no-cache-dir --index-strategy unsafe-best-match esphome-device-builder==1.28.1
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libffi-dev zlib1g-dev libjpeg62-turbo-dev cmake \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+        | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path \
+    && uv pip install --no-cache-dir --index-strategy unsafe-best-match \
+        -r /requirements.txt \
+    && uv pip install --no-cache-dir --index-strategy unsafe-best-match \
+        esphome-device-builder==1.28.1 \
+    && apt-get purge -y --auto-remove cmake \
+    && rm -rf /root/.cargo /root/.rustup
 
 RUN \
     platformio settings set enable_telemetry No \
@@ -120,10 +117,10 @@ FROM base-${BUILD_TYPE} AS final
 COPY . /esphome
 RUN uv pip install --no-cache-dir --index-strategy unsafe-best-match -e /esphome
 
-# Drop the Rust toolchain installed for building sdists; the small -dev
-# packages stay because installed extensions link against their runtimes
-# (libffi8, zlib1g, libjpeg62-turbo).
-RUN rm -rf /root/.cargo /root/.rustup /var/lib/apt/lists/* \
+# The Rust toolchain and cmake were already removed inside the wheel-build
+# layer; the small -dev packages stay because installed extensions link
+# against their runtimes (libffi8, zlib1g, libjpeg62-turbo).
+RUN rm -rf /var/lib/apt/lists/* \
     && apt-get clean
 
 ENV ESPHOME_IS_DOCKER_IMAGE=true

@@ -64,8 +64,10 @@ docker on the host and a kernel with `CONFIG_BINFMT_MISC`.
   for amd64/arm64 only); two apt pins corrected for the armhf pool.
 - piwheels as an extra uv index + `--index-strategy unsafe-best-match`.
 - Build deps added so no armv7 wheel gap blocks us: rustup stable (Rust-only
-  sdists: cbor2, resvg-py, ...; purged in the final stage), libffi-dev,
-  zlib1g-dev, libjpeg62-turbo-dev, cmake (kept; small and linked at runtime).
+  sdists: cbor2, resvg-py, ...), libffi-dev, zlib1g-dev, libjpeg62-turbo-dev,
+  cmake — all installed, used, and purged inside a single layer so the
+  ~700MB toolchain never persists in the image (the -dev headers stay;
+  installed extensions link against their runtimes).
 - `BUILD_JOBS` build-arg sizes `CARGO_BUILD_JOBS`/`MAKEFLAGS` (local default
   12, CI passes 4).
 
