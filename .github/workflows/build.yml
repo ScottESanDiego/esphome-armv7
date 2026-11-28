@@ -143,7 +143,7 @@ jobs:
 
       - name: Build base image (only when the pinned docker-base changed)
         if: needs.check.outputs.build_base == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: docker-base
           target: base
@@ -156,7 +156,7 @@ jobs:
           cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/base:buildcache,mode=max
 
       - name: Smoke-test build (loaded locally, not pushed yet)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: esphome
           file: esphome/docker/Dockerfile.armv7
@@ -189,7 +189,7 @@ jobs:
           PYEOF
 
       - name: Publish to ghcr
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: esphome
           file: esphome/docker/Dockerfile.armv7
