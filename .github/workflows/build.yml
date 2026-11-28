@@ -16,11 +16,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: ESPHome version to build (default: latest release)
+        description: 'ESPHome version to build (default: latest release)'
         required: false
         type: string
       force:
-        description: Rebuild even if the version is already published
+        description: 'Rebuild even if the version is already published'
         required: false
         type: boolean
         default: false
