@@ -1,0 +1,206 @@
+# Keeps ghcr.io/<owner>/esphome-armv7 current with upstream ESPHome releases.
+#
+# No user-managed secrets: images are pushed to ghcr.io with the workflow's
+# GITHUB_TOKEN. The base image is built once per upstream docker-base bump
+# and cached in ghcr; layer caches live in ghcr too (the GHA cache's 7-day
+# TTL is useless for monthly releases).
+#
+# Runs on the free arm64 hosted runner: its Neoverse core can execute 32-bit
+# armhf natively, so the build avoids QEMU. A probe falls back to QEMU (slow)
+# if a future runner image loses AArch32 support.
+name: Build armv7 image
+
+on:
+  schedule:
+    - cron: '17 4 * * 1' # Mondays ~04:17 UTC
+  workflow_dispatch:
+    inputs:
+      version:
+        description: ESPHome version to build (default: latest release)
+        required: false
+        type: string
+      force:
+        description: Rebuild even if the version is already published
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency: build-armv7
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      repo: ${{ steps.plan.outputs.repo }}
+      version: ${{ steps.version.outputs.version }}
+      should_build: ${{ steps.plan.outputs.should_build }}
+      base_tag: ${{ steps.plan.outputs.base_tag }}
+      build_base: ${{ steps.plan.outputs.build_base }}
+    steps:
+      - name: Resolve ESPHome version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            v="${INPUT_VERSION#v}"
+          else
+            v=$(gh release view --repo esphome/esphome --json tagName -q .tagName)
+            v="${v#v}"
+          fi
+          # Keep the value shell-safe for later steps.
+          case "$v" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "Bad version: $v" >&2; exit 1 ;;
+          esac
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Check what is missing on ghcr
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          v="${{ steps.version.outputs.version }}"
+          repo=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+
+          # ESPHome pins its docker-base revision in its release Dockerfile.
+          btag="debian-$(curl -fsSL "https://raw.githubusercontent.com/esphome/esphome/${v}/docker/Dockerfile" \
+                | sed -n 's/^ARG BUILD_BASE_VERSION=//p' | head -1)"
+          test "${btag#debian-}" != "debian-"
+          echo "base_tag=$btag" >> "$GITHUB_OUTPUT"
+
+          # Tags of a package in this repo; empty when the package is unknown.
+          ghcr_tags() {
+            local tok
+            tok=$(curl -s "https://ghcr.io/token?scope=repository:${repo}/$1:pull" \
+                  -H "Authorization: Bearer ${GH_TOKEN}" | jq -r '.token // empty')
+            curl -s -H "Authorization: Bearer ${tok}" \
+              "https://ghcr.io/v2/${repo}/$1/tags/list" | jq -r '.tags[]?' || true
+          }
+
+          if [ "$FORCE" != "true" ] && ghcr_tags esphome-armv7 | grep -qx -- "$v"; then
+            echo "ESPHome $v is already published; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+            echo should_build=false >> "$GITHUB_OUTPUT"
+          else
+            echo "Will build ESPHome $v (base $btag)." >> "$GITHUB_STEP_SUMMARY"
+            echo should_build=true >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$FORCE" != "true" ] && ghcr_tags esphome-armv7-base | grep -qx -- "$btag"; then
+            echo build_base=false >> "$GITHUB_OUTPUT"
+          else
+            echo build_base=true >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.result == 'success' && needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 330
+    env:
+      REPO: ${{ needs.check.outputs.repo }}
+      V: ${{ needs.check.outputs.version }}
+      BASE_TAG: ${{ needs.check.outputs.base_tag }}
+    steps:
+      - uses: actions/checkout@v5 # our repo: Dockerfile.armv7 + docker-base/
+
+      - uses: actions/checkout@v5
+        with:
+          repository: esphome/esphome
+          ref: ${{ needs.check.outputs.version }}
+          path: esphome
+
+      - name: Stage the armv7 Dockerfile into the esphome checkout
+        run: cp Dockerfile.armv7 esphome/docker/Dockerfile.armv7
+
+      - name: Verify native 32-bit armhf execution
+        id: arm32-probe
+        continue-on-error: true
+        run: docker run --rm --platform linux/arm/v7 alpine uname -m | grep -qx armv7l
+
+      - name: Set up QEMU (fallback if AArch32 is unavailable)
+        if: steps.arm32-probe.outcome == 'failure'
+        uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build base image (only when the pinned docker-base changed)
+        if: needs.check.outputs.build_base == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-base
+          target: base
+          platforms: linux/arm/v7
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7-base:${{ env.BASE_TAG }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7-base:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7-base:buildcache,mode=max
+
+      - name: Smoke-test build (loaded locally, not pushed yet)
+        uses: docker/build-push-action@v6
+        with:
+          context: esphome
+          file: esphome/docker/Dockerfile.armv7
+          platforms: linux/arm/v7
+          load: true
+          push: false
+          provenance: false
+          build-args: |
+            BUILD_VERSION=${{ env.V }}
+            BUILD_TYPE=docker
+            BASE_IMAGE=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7-base:${{ env.BASE_TAG }}
+            BUILD_JOBS=4
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:${{ env.V }}
+            ${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:latest
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:buildcache,mode=max
+
+      - name: Smoke test
+        env:
+          IMG: ${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:${{ needs.check.outputs.version }}
+        run: |
+          docker run --rm --platform linux/arm/v7 "$IMG" version | tee ver.log
+          grep -q "Version: ${V}" ver.log
+          docker run --rm --platform linux/arm/v7 --entrypoint python "$IMG" \
+            -c 'import PIL.Image, cryptography, cffi, cbor2, yaml, zeroconf, aiohttp, resvg_py;
+                from PIL import features;
+                assert features.check("jpg") and features.check("zlib");
+                print("native extensions ok")'
+
+      - name: Publish to ghcr
+        uses: docker/build-push-action@v6
+        with:
+          context: esphome
+          file: esphome/docker/Dockerfile.armv7
+          platforms: linux/arm/v7
+          push: true
+          provenance: false
+          build-args: |
+            BUILD_VERSION=${{ env.V }}
+            BUILD_TYPE=docker
+            BASE_IMAGE=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7-base:${{ env.BASE_TAG }}
+            BUILD_JOBS=4
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:${{ env.V }}
+            ${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:latest
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:buildcache

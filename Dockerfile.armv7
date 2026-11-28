@@ -1,0 +1,129 @@
+# armv7 variant of docker/Dockerfile (upstream dropped armv7 images in 2025.2).
+# Differences from the release Dockerfile:
+#   - Base image comes from BASE_IMAGE: either esphome-docker-base-armv7:local
+#     (built from the vendored docker-base/, which upstream publishes for
+#     amd64/arm64 only) or a named build context (used by CI).
+#   - piwheels as an extra package index for armv7 wheels that PyPI lacks.
+#   - rustup + -dev packages so Rust/C-extension sdists can be built.
+# Build (from an esphome checkout with this file as docker/Dockerfile.armv7):
+#   docker buildx build --platform linux/arm/v7 -f docker/Dockerfile.armv7 \
+#     --build-arg BUILD_TYPE=docker --build-arg BUILD_VERSION=<tag> \
+#     -t scotte/esphome-armv7:<tag> --load .
+
+ARG BUILD_VERSION=dev
+ARG BUILD_TYPE=docker
+ARG BASE_IMAGE=esphome-docker-base-armv7:local
+ARG BUILD_JOBS=12
+
+FROM ${BASE_IMAGE} AS base-source-docker
+FROM ${BASE_IMAGE} AS base-source-ha-addon
+
+ARG BUILD_TYPE
+FROM base-source-${BUILD_TYPE} AS base
+
+RUN git config --system --add safe.directory "*" \
+    && git config --system advice.detachedHead false
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Prebuilt 32-bit ARM wheels where PyPI has none; sdists still build from
+# source with the base image's build-essential if no wheel matches.
+ENV UV_EXTRA_INDEX_URL=https://www.piwheels.org/simple
+
+RUN pip install --no-cache-dir -U pip uv==0.10.1
+
+COPY requirements.txt /
+
+# Rust-based deps (cbor2 via smp, resvg-py, ...) publish no armv7 wheels for
+# CPython 3.14, so build them from sdist with current rustup stable (Debian's
+# rustc lags their MSRV). libffi-dev is needed for cffi (via cryptography).
+# Toolchain removed again in the final stage.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libffi-dev zlib1g-dev libjpeg62-turbo-dev cmake \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+
+ENV PATH=/root/.cargo/bin:${PATH}
+# Cores to use for source builds; each compiles under QEMU emulation when
+# cross-building, so generous values help on big hosts (CI passes its core count).
+ARG BUILD_JOBS
+ENV CARGO_BUILD_JOBS=${BUILD_JOBS}
+ENV MAKEFLAGS=-j${BUILD_JOBS}
+
+RUN \
+    uv pip install --no-cache-dir --index-strategy unsafe-best-match \
+    -r /requirements.txt
+
+# Install the ESPHome Device Builder dashboard.
+RUN uv pip install --no-cache-dir --index-strategy unsafe-best-match esphome-device-builder==1.28.1
+
+RUN \
+    platformio settings set enable_telemetry No \
+    && platformio settings set check_platformio_interval 1000000 \
+    && mkdir -p /piolibs
+
+ARG BUILD_VERSION
+
+LABEL \
+    org.opencontainers.image.authors="The ESPHome Authors" \
+    org.opencontainers.image.title="ESPHome" \
+    org.opencontainers.image.description="ESPHome is a system to configure your microcontrollers by simple yet powerful configuration files and control them remotely through Home Automation systems" \
+    org.opencontainers.image.url="https://esphome.io/" \
+    org.opencontainers.image.documentation="https://esphome.io/" \
+    org.opencontainers.image.source="https://github.com/esphome/esphome" \
+    org.opencontainers.image.licenses="ESPHome" \
+    org.opencontainers.image.version=${BUILD_VERSION}
+
+
+# ======================= docker-type image =======================
+FROM base AS base-docker
+
+# Expose the dashboard to Docker
+EXPOSE 6052
+
+# Run healthcheck (heartbeat)
+HEALTHCHECK --interval=30s --timeout=30s \
+    CMD curl --fail http://localhost:6052/version -A "HealthCheck" || exit 1
+
+COPY docker/docker_entrypoint.sh /entrypoint.sh
+
+# The directory the user should mount their configuration files to
+VOLUME /config
+WORKDIR /config
+# Set entrypoint to esphome (via a script) so that the user doesn't have to type 'esphome'
+# in every docker command twice
+ENTRYPOINT ["/entrypoint.sh"]
+# When no arguments given, start the dashboard in the workdir
+CMD ["dashboard", "/config"]
+
+
+# ======================= ha-addon-type image =======================
+FROM base AS base-ha-addon
+
+# Copy root filesystem
+COPY docker/ha-addon-rootfs/ /
+
+ARG BUILD_VERSION
+LABEL \
+    io.hass.name="ESPHome" \
+    io.hass.description="ESPHome is a system to configure your microcontrollers by simple yet powerful configuration files and control them remotely through Home Automation systems" \
+    io.hass.type="addon" \
+    io.hass.version="${BUILD_VERSION}"
+
+ARG BUILD_TYPE
+FROM base-${BUILD_TYPE} AS final
+
+# Copy esphome and install
+COPY . /esphome
+RUN uv pip install --no-cache-dir --index-strategy unsafe-best-match -e /esphome
+
+# Drop the Rust toolchain installed for building sdists; the small -dev
+# packages stay because installed extensions link against their runtimes
+# (libffi8, zlib1g, libjpeg62-turbo).
+RUN rm -rf /root/.cargo /root/.rustup /var/lib/apt/lists/* \
+    && apt-get clean
+
+ENV ESPHOME_IS_DOCKER_IMAGE=true
