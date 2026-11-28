@@ -96,7 +96,7 @@ jobs:
             echo should_build=true >> "$GITHUB_OUTPUT"
           fi
 
-          if [ "$FORCE" != "true" ] && ghcr_tags esphome-armv7-base | grep -qx -- "$btag"; then
+          if [ "$FORCE" != "true" ] && ghcr_tags esphome-armv7/base | grep -qx -- "$btag"; then
             echo build_base=false >> "$GITHUB_OUTPUT"
           else
             echo build_base=true >> "$GITHUB_OUTPUT"
@@ -112,9 +112,9 @@ jobs:
       V: ${{ needs.check.outputs.version }}
       BASE_TAG: ${{ needs.check.outputs.base_tag }}
     steps:
-      - uses: actions/checkout@v5 # our repo: Dockerfile.armv7 + docker-base/
+      - uses: actions/checkout@v7 # our repo: Dockerfile.armv7 + docker-base/
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           repository: esphome/esphome
           ref: ${{ needs.check.outputs.version }}
@@ -130,12 +130,12 @@ jobs:
 
       - name: Set up QEMU (fallback if AArch32 is unavailable)
         if: steps.arm32-probe.outcome == 'failure'
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: Log in to ghcr
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -151,9 +151,9 @@ jobs:
           push: true
           provenance: false
           tags: |
-            ${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7-base:${{ env.BASE_TAG }}
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7-base:buildcache
-          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7-base:buildcache,mode=max
+            ${{ env.REGISTRY }}/${{ env.REPO }}/base:${{ env.BASE_TAG }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/base:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/base:buildcache,mode=max
 
       - name: Smoke-test build (loaded locally, not pushed yet)
         uses: docker/build-push-action@v6
@@ -167,25 +167,26 @@ jobs:
           build-args: |
             BUILD_VERSION=${{ env.V }}
             BUILD_TYPE=docker
-            BASE_IMAGE=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7-base:${{ env.BASE_TAG }}
+            BASE_IMAGE=${{ env.REGISTRY }}/${{ env.REPO }}/base:${{ env.BASE_TAG }}
             BUILD_JOBS=4
           tags: |
-            ${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:${{ env.V }}
-            ${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:latest
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:buildcache
-          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:buildcache,mode=max
+            ${{ env.REGISTRY }}/${{ env.REPO }}:${{ env.V }}
+            ${{ env.REGISTRY }}/${{ env.REPO }}:latest
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}:buildcache,mode=max
 
       - name: Smoke test
         env:
-          IMG: ${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:${{ needs.check.outputs.version }}
+          IMG: ${{ env.REGISTRY }}/${{ env.REPO }}:${{ needs.check.outputs.version }}
         run: |
           docker run --rm --platform linux/arm/v7 "$IMG" version | tee ver.log
           grep -q "Version: ${V}" ver.log
-          docker run --rm --platform linux/arm/v7 --entrypoint python "$IMG" \
-            -c 'import PIL.Image, cryptography, cffi, cbor2, yaml, zeroconf, aiohttp, resvg_py;
-                from PIL import features;
-                assert features.check("jpg") and features.check("zlib");
-                print("native extensions ok")'
+          docker run -i --rm --platform linux/arm/v7 --entrypoint python "$IMG" - <<'PYEOF'
+          import PIL.Image, cryptography, cffi, cbor2, yaml, zeroconf, aiohttp, resvg_py
+          from PIL import features
+          assert features.check("jpg") and features.check("zlib")
+          print("native extensions ok")
+          PYEOF
 
       - name: Publish to ghcr
         uses: docker/build-push-action@v6
@@ -198,9 +199,9 @@ jobs:
           build-args: |
             BUILD_VERSION=${{ env.V }}
             BUILD_TYPE=docker
-            BASE_IMAGE=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7-base:${{ env.BASE_TAG }}
+            BASE_IMAGE=${{ env.REGISTRY }}/${{ env.REPO }}/base:${{ env.BASE_TAG }}
             BUILD_JOBS=4
           tags: |
-            ${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:${{ env.V }}
-            ${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:latest
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/esphome-armv7:buildcache
+            ${{ env.REGISTRY }}/${{ env.REPO }}:${{ env.V }}
+            ${{ env.REGISTRY }}/${{ env.REPO }}:latest
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}:buildcache
