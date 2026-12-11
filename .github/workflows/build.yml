@@ -1,9 +1,8 @@
 # Keeps ghcr.io/<owner>/esphome-armv7 current with upstream ESPHome releases.
 #
 # No user-managed secrets: images are pushed to ghcr.io with the workflow's
-# GITHUB_TOKEN. The base image is built once per upstream docker-base bump
-# and cached in ghcr; layer caches live in ghcr too (the GHA cache's 7-day
-# TTL is useless for monthly releases).
+# GITHUB_TOKEN. Published images record the upstream inputs used to build
+# them. Layer caches also live in ghcr.
 #
 # Runs on the free arm64 hosted runner: its Neoverse core can execute 32-bit
 # armhf natively, so the build avoids QEMU. A probe falls back to QEMU (slow)
@@ -31,76 +30,36 @@ permissions:
 
 concurrency: build-armv7
 
-env:
-  REGISTRY: ghcr.io
-
 jobs:
   check:
     runs-on: ubuntu-latest
     outputs:
-      repo: ${{ steps.plan.outputs.repo }}
-      version: ${{ steps.version.outputs.version }}
+      image: ${{ steps.plan.outputs.image }}
+      version: ${{ steps.plan.outputs.version }}
       should_build: ${{ steps.plan.outputs.should_build }}
-      base_tag: ${{ steps.plan.outputs.base_tag }}
+      source_commit: ${{ steps.plan.outputs.source_commit }}
+      base_commit: ${{ steps.plan.outputs.base_commit }}
+      base: ${{ steps.plan.outputs.base }}
+      base_digest: ${{ steps.plan.outputs.base_digest }}
+      parent: ${{ steps.plan.outputs.parent }}
       build_base: ${{ steps.plan.outputs.build_base }}
     steps:
-      - name: Resolve ESPHome version
-        id: version
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INPUT_VERSION: ${{ github.event.inputs.version }}
-        run: |
-          if [ -n "$INPUT_VERSION" ]; then
-            v="${INPUT_VERSION#v}"
-          else
-            v=$(gh release view --repo esphome/esphome --json tagName -q .tagName)
-            v="${v#v}"
-          fi
-          # Keep the value shell-safe for later steps.
-          case "$v" in
-            [0-9]*.[0-9]*.[0-9]*) ;;
-            *) echo "Bad version: $v" >&2; exit 1 ;;
-          esac
-          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Log in to ghcr
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
 
-      - name: Check what is missing on ghcr
+      - name: Compare upstream inputs with published images
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          FORCE: ${{ github.event.inputs.force }}
-        run: |
-          v="${{ steps.version.outputs.version }}"
-          repo=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')
-          echo "repo=$repo" >> "$GITHUB_OUTPUT"
-
-          # ESPHome pins its docker-base revision in its release Dockerfile.
-          btag="debian-$(curl -fsSL "https://raw.githubusercontent.com/esphome/esphome/${v}/docker/Dockerfile" \
-                | sed -n 's/^ARG BUILD_BASE_VERSION=//p' | head -1)"
-          test "${btag#debian-}" != "debian-"
-          echo "base_tag=$btag" >> "$GITHUB_OUTPUT"
-
-          # Tags of a package in this repo; empty when the package is unknown.
-          ghcr_tags() {
-            local tok
-            tok=$(curl -s "https://ghcr.io/token?scope=repository:${repo}/$1:pull" \
-                  -H "Authorization: Bearer ${GH_TOKEN}" | jq -r '.token // empty')
-            curl -s -H "Authorization: Bearer ${tok}" \
-              "https://ghcr.io/v2/${repo}/$1/tags/list" | jq -r '.tags[]?' || true
-          }
-
-          if [ "$FORCE" != "true" ] && ghcr_tags esphome-armv7 | grep -qx -- "$v"; then
-            echo "ESPHome $v is already published; nothing to do." >> "$GITHUB_STEP_SUMMARY"
-            echo should_build=false >> "$GITHUB_OUTPUT"
-          else
-            echo "Will build ESPHome $v (base $btag)." >> "$GITHUB_STEP_SUMMARY"
-            echo should_build=true >> "$GITHUB_OUTPUT"
-          fi
-
-          if [ "$FORCE" != "true" ] && ghcr_tags esphome-armv7/base | grep -qx -- "$btag"; then
-            echo build_base=false >> "$GITHUB_OUTPUT"
-          else
-            echo build_base=true >> "$GITHUB_OUTPUT"
-          fi
+          INPUT_VERSION: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+        run: python3 .github/scripts/plan_build.py
 
   build:
     needs: check
@@ -108,17 +67,24 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 330
     env:
-      REPO: ${{ needs.check.outputs.repo }}
+      IMAGE: ${{ needs.check.outputs.image }}
       V: ${{ needs.check.outputs.version }}
-      BASE_TAG: ${{ needs.check.outputs.base_tag }}
+      BASE: ${{ needs.check.outputs.base }}
     steps:
-      - uses: actions/checkout@v7 # our repo: Dockerfile.armv7 + docker-base/
+      - uses: actions/checkout@v7
 
       - uses: actions/checkout@v7
         with:
           repository: esphome/esphome
-          ref: ${{ needs.check.outputs.version }}
+          ref: ${{ needs.check.outputs.source_commit }}
           path: esphome
+
+      - uses: actions/checkout@v7
+        if: needs.check.outputs.build_base == 'true'
+        with:
+          repository: esphome/docker-base
+          ref: ${{ needs.check.outputs.base_commit }}
+          path: upstream-base
 
       - name: Stage the armv7 Dockerfile into the esphome checkout
         run: cp Dockerfile.armv7 esphome/docker/Dockerfile.armv7
@@ -141,19 +107,37 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Build base image (only when the pinned docker-base changed)
+      - name: Prepare upstream base Dockerfile with ARMhf package pins
+        if: needs.check.outputs.build_base == 'true'
+        run: |
+          python3 .github/scripts/plan_build.py upstream-base/debian/Dockerfile \
+            > upstream-base/debian/Dockerfile.armv7
+
+      - name: Build base image
+        id: build_base
         if: needs.check.outputs.build_base == 'true'
         uses: docker/build-push-action@v7
         with:
-          context: docker-base
+          context: upstream-base/debian
+          file: upstream-base/debian/Dockerfile.armv7
           target: base
           platforms: linux/arm/v7
           push: true
           provenance: false
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.REPO }}/base:${{ env.BASE_TAG }}
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/base:buildcache
-          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}/base:buildcache,mode=max
+          build-args: BASE_PARENT=${{ needs.check.outputs.parent }}
+          labels: |
+            io.github.esphome-armv7.base-revision=${{ needs.check.outputs.base_commit }}
+            io.github.esphome-armv7.base-parent=${{ needs.check.outputs.parent }}
+          tags: ${{ env.BASE }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}/base:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE }}/base:buildcache,mode=max
+
+      - name: Pin the local base for the ESPHome build
+        env:
+          BASE_DIGEST: ${{ steps.build_base.outputs.digest || needs.check.outputs.base_digest }}
+        run: |
+          test -n "$BASE_DIGEST"
+          printf 'BASE_IMAGE=%s@%s\nBASE_DIGEST=%s\n' "$BASE" "$BASE_DIGEST" "$BASE_DIGEST" >> "$GITHUB_ENV"
 
       - name: Smoke-test build (loaded locally, not pushed yet)
         uses: docker/build-push-action@v7
@@ -167,17 +151,15 @@ jobs:
           build-args: |
             BUILD_VERSION=${{ env.V }}
             BUILD_TYPE=docker
-            BASE_IMAGE=${{ env.REGISTRY }}/${{ env.REPO }}/base:${{ env.BASE_TAG }}
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
             BUILD_JOBS=4
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.REPO }}:${{ env.V }}
-            ${{ env.REGISTRY }}/${{ env.REPO }}:latest
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}:buildcache
-          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}:buildcache,mode=max
+          tags: ${{ env.IMAGE }}:${{ env.V }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max
 
       - name: Smoke test
         env:
-          IMG: ${{ env.REGISTRY }}/${{ env.REPO }}:${{ needs.check.outputs.version }}
+          IMG: ${{ env.IMAGE }}:${{ env.V }}
         run: |
           docker run --rm --platform linux/arm/v7 "$IMG" version | tee ver.log
           grep -q "Version: ${V}" ver.log
@@ -199,9 +181,12 @@ jobs:
           build-args: |
             BUILD_VERSION=${{ env.V }}
             BUILD_TYPE=docker
-            BASE_IMAGE=${{ env.REGISTRY }}/${{ env.REPO }}/base:${{ env.BASE_TAG }}
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
             BUILD_JOBS=4
+          labels: |
+            io.github.esphome-armv7.esphome-revision=${{ needs.check.outputs.source_commit }}
+            io.github.esphome-armv7.base-digest=${{ env.BASE_DIGEST }}
           tags: |
-            ${{ env.REGISTRY }}/${{ env.REPO }}:${{ env.V }}
-            ${{ env.REGISTRY }}/${{ env.REPO }}:latest
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.REPO }}:buildcache
+            ${{ env.IMAGE }}:${{ env.V }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
