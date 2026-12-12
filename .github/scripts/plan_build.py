@@ -11,10 +11,6 @@ import sys
 ESPHOME = "esphome/esphome"
 DOCKER_BASE = "esphome/docker-base"
 LABEL_PREFIX = "io.github.esphome-armv7."
-ARMHF_PINS = {
-    "patch=2.8-2": "patch=2.8-2+deb13u1",
-    "libssl-dev=3.5.7-1~deb13u3": "libssl-dev=3.5.9-1~deb13u1",
-}
 
 
 def command(*args):
@@ -48,13 +44,21 @@ def prepare_base(dockerfile):
     source = re.search(r"^FROM ([^\s$]+) AS base[ \t]*$", dockerfile, re.MULTILINE | re.IGNORECASE)
     if not source:
         raise ValueError("Could not find a literal upstream FROM image for the base stage.")
+    remaining = dockerfile[source.end():]
+    next_stage = re.search(r"^FROM[ \t]", remaining, re.MULTILINE | re.IGNORECASE)
+    base_end = next_stage.start() if next_stage else len(remaining)
+    # Let apt select a compatible package set from the Python parent's Debian repositories.
+    base_stage = re.sub(
+        r"(?<!\S)apt(?:-get)?[ \t]+install\b(?:[^&;\n\\]|\\\n)*",
+        lambda install: re.sub(r"(?<!\S)([a-z0-9][a-z0-9+.:-]*)=[^\s\\]+", r"\1", install[0]),
+        remaining[:base_end],
+    )
     recipe = (
         dockerfile[:source.start()]
         + f"ARG BASE_PARENT={source[1]}\nFROM ${{BASE_PARENT}} AS base"
-        + dockerfile[source.end():]
+        + base_stage
+        + remaining[base_end:]
     )
-    for upstream, armhf in ARMHF_PINS.items():
-        recipe = re.sub(rf"(?<!\S){re.escape(upstream)}(?=\s|$)", armhf, recipe)
     return source[1], recipe
 
 

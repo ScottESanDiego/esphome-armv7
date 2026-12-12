@@ -43,7 +43,7 @@ Device Builder at it as a remote build server (Settings → Send builds).
 - Builds on the free `ubuntu-24.04-arm` hosted runner: its Neoverse CPU
   executes 32-bit armhf natively, so no QEMU slowdown. A probe falls back to
   `docker/setup-qemu-action` if a future runner image ever drops AArch32.
-- CI builds the pinned upstream base recipe with ARMhf package fixes. It
+- CI builds the pinned upstream base recipe with ARMhf packages resolved by apt. It
   rebuilds the base when that revision changes or its parent image gets a new
   `linux/arm/v7` digest, even if the parent tag stays the same. If the parent
   lacks an ARMv7 image, the check fails before building. Layer caches persist
@@ -64,7 +64,8 @@ docker on the host and a kernel with `CONFIG_BINFMT_MISC`.
 ## Divergences from upstream (see `Dockerfile.armv7`, `docker-base/Dockerfile`)
 
 - CI uses the pinned upstream base recipe, and local builds use the vendored
-  `docker-base/` copy. Both apply package pin fixes for the ARMhf pool.
+  `docker-base/` copy. Both let apt resolve the base package versions together
+  from Debian's ARMhf repositories.
 - piwheels as an extra uv index + `--index-strategy unsafe-best-match`.
 - Build deps added so no armv7 wheel gap blocks us: rustup stable (Rust-only
   sdists: cbor2, resvg-py, ...), libffi-dev, zlib1g-dev, libjpeg62-turbo-dev,

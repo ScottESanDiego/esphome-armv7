@@ -107,7 +107,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Prepare upstream base Dockerfile with ARMhf package pins
+      - name: Prepare upstream base Dockerfile for ARMhf
         if: needs.check.outputs.build_base == 'true'
         run: |
           python3 .github/scripts/plan_build.py upstream-base/debian/Dockerfile \

@@ -1,8 +1,5 @@
 # Vendored from https://github.com/esphome/docker-base (main) debian/Dockerfile.
-# Only change: two apt pins corrected for the armhf pool, whose binNMU
-# revisions differ from amd64/arm64 (verified with apt-get -s on armhf):
-#   patch=2.8-2+deb13u1        (upstream: 2.8-2)
-#   libssl-dev=3.5.9-1~deb13u1 (upstream: 3.5.7-1~deb13u3, security pocket)
+# Let apt resolve the base packages together for armhf.
 FROM python:3.14-slim-trixie AS base
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -11,17 +8,17 @@ RUN \
   set -x \
   && apt update \
   && apt install -y --no-install-recommends \
-      iputils-ping=3:20240905-3 \
-      git=1:2.47.3-0+deb13u1 \
-      curl=8.14.1-2+deb13u7 \
-      openssh-client=1:10.0p1-7+deb13u4 \
-      libcairo2=1.18.4-1+b1 \
-      libmagic1t64=1:5.46-5 \
-      patch=2.8-2+deb13u1 \
-      build-essential=12.12 \
-      libssl-dev=3.5.9-1~deb13u1 \
-      libusb-1.0-0=2:1.0.28-1 \
-      ccache=4.11.2-2 \
+      iputils-ping \
+      git \
+      curl \
+      openssh-client \
+      libcairo2 \
+      libmagic1t64 \
+      patch \
+      build-essential \
+      libssl-dev \
+      libusb-1.0-0 \
+      ccache \
   && apt purge -y --auto-remove \
   && rm -rf \
       /tmp/* \
